@@ -1,0 +1,37 @@
+{
+  "port": 8788,
+  "host": "127.0.0.1",
+  "probe": { "method": "chat", "timeout_ms": 1500, "concurrency": 4, "interval_s": 0, "prompt": "ping" },
+  "policy": {
+    "cooldown_base_s": 2,
+    "cooldown_max_s": 600,
+    "breaker_threshold": 3,
+    "breaker_reset_s": 120,
+    "rate_limit_per_min": 0,
+    "max_attempts": 3,
+    "request_timeout_s": 5
+  },
+  "channels": [
+    {
+      "id": "quota-gone",
+      "label": "free tier that is out of quota today",
+      "base_url": "http://127.0.0.1:8799/ratelimited",
+      "api_key_env": "DEMO_QUOTA_KEY",
+      "models": [{ "id": "demo-large", "tier": "general", "context": 131072, "tags": ["tools", "json"], "rating": 99 }]
+    },
+    {
+      "id": "flaky",
+      "label": "upstream that is throwing 500s",
+      "base_url": "http://127.0.0.1:8799/broken",
+      "api_key_env": "DEMO_FLAKY_KEY",
+      "models": [{ "id": "demo-flaky", "tier": "general", "context": 65536, "tags": ["json"], "rating": 90 }]
+    },
+    {
+      "id": "healthy",
+      "label": "a free tier that is actually working",
+      "base_url": "http://127.0.0.1:8799/ok",
+      "api_key_env": "DEMO_GOOD_KEY",
+      "models": [{ "id": "demo-good", "tier": "general", "context": 32768, "tags": ["tools", "json"], "rating": 50 }]
+    }
+  ]
+}

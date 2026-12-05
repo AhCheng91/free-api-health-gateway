@@ -1,0 +1,36 @@
+{
+  "name": "free-api-health-gateway",
+  "version": "0.1.0",
+  "description": "Health checks and 429-proof failover for pools of free-tier OpenAI-compatible APIs.",
+  "type": "module",
+  "bin": {
+    "fahg": "bin/fahg.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node bin/fahg.mjs serve",
+    "probe": "node bin/fahg.mjs probe"
+  },
+  "keywords": [
+    "openai-compatible",
+    "free-tier",
+    "rate-limit",
+    "429",
+    "failover",
+    "circuit-breaker",
+    "llm-gateway",
+    "health-check"
+  ],
+  "license": "MIT",
+  "files": [
+    "bin",
+    "src",
+    "examples",
+    "config.example.json",
+    "README.md",
+    "LICENSE"
+  ]
+}

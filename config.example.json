@@ -1,0 +1,76 @@
+{
+  "port": 8787,
+  "host": "127.0.0.1",
+  "probe": {
+    "method": "chat",
+    "timeout_ms": 8000,
+    "concurrency": 4,
+    "interval_s": 300,
+    "prompt": "ping"
+  },
+  "policy": {
+    "cooldown_base_s": 20,
+    "cooldown_max_s": 600,
+    "breaker_threshold": 3,
+    "breaker_reset_s": 120,
+    "rate_limit_per_min": 0,
+    "max_attempts": 4
+  },
+  "channels": [
+    {
+      "id": "groq",
+      "label": "Groq free tier (set GROQ_API_KEY=sk-demo-xxxxxxxx)",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "models": [
+        {
+          "id": "llama-3.3-70b-versatile",
+          "tier": "general",
+          "context": 131072,
+          "tags": ["tools", "json"],
+          "rating": 60
+        },
+        {
+          "id": "llama-3.1-8b-instant",
+          "tier": "fast",
+          "context": 131072,
+          "tags": ["tools", "json"],
+          "rating": 50
+        }
+      ],
+      "headers": {}
+    },
+    {
+      "id": "openrouter",
+      "label": "OpenRouter free tier (set OPENROUTER_API_KEY=sk-demo-xxxxxxxx)",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "models": [
+        {
+          "id": "meta-llama/llama-3.3-70b-instruct:free",
+          "tier": "general",
+          "context": 131072,
+          "tags": ["tools", "json"],
+          "rating": 55
+        }
+      ],
+      "headers": {}
+    },
+    {
+      "id": "cerebras",
+      "label": "Cerebras free tier (set CEREBRAS_API_KEY=sk-demo-xxxxxxxx)",
+      "base_url": "https://api.cerebras.ai/v1",
+      "api_key_env": "CEREBRAS_API_KEY",
+      "models": [
+        {
+          "id": "llama-3.3-70b",
+          "tier": "fast",
+          "context": 65536,
+          "tags": ["json"],
+          "rating": 52
+        }
+      ],
+      "headers": {}
+    }
+  ]
+}
