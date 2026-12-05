@@ -253,7 +253,6 @@ coding / general, by header, model alias or inference), per-day metrics and a **
 report** with "what to do next" recommendations, tool-call translation both ways, and a
 `doctor` command that says exactly which channel is misconfigured.
 
-→ **Free API Health Gateway — full skill** *(Agensi listing link lands here when it goes live)*
-<!-- AGENSI_LINK_PLACEHOLDER: replace the line above with the listing URL before publishing -->
+→ **[Free API Health Gateway — full skill ($5 on Agensi)](https://www.agensi.io/skills/free-api-health-gateway)**
 
 The open-source core here stays free and MIT-licensed either way.
