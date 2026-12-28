@@ -55,7 +55,7 @@ test('probe prints a table, persists state and exits 0 when something is healthy
   assert.match(out, /ok\s+healthy\s+\d+ms\s+200/);
   assert.match(out, /ratelimited\s+cooldown/);
   assert.match(out, /broken\s+/);
-  assert.doesNotMatch(out, /sk-test/);
+  assert.doesNotMatch(out, /key-test/);
   assert.equal(stderr.text(), '');
 
   const state = JSON.parse(readFileSync(join(ws.dir, 'state.json'), 'utf8'));
@@ -79,7 +79,7 @@ test('probe --json emits machine-readable output and still hid es secrets', asyn
   assert.equal(code, 0);
   const parsed = JSON.parse(stdout.text());
   assert.equal(parsed.totals.healthy, 1);
-  assert.doesNotMatch(stdout.text(), /sk-test/);
+  assert.doesNotMatch(stdout.text(), /key-test/);
 });
 
 test('probe exits 1 when no channel is healthy', async (t) => {
@@ -127,7 +127,7 @@ test('report renders markdown from saved state and models lists the catalog', as
 
 test('a missing or invalid config fails with an actionable message', async () => {
   const stderr = sink();
-  const code = await runCli(['probe', '--config', '/nope/missing.json'], { stdout: sink(), stderr, env: {} });
+  const code = await runCli(['probe', '--config', join(tmpdir(), 'fahg-absent', 'missing.json')], { stdout: sink(), stderr, env: {} });
   assert.equal(code, 1);
   assert.match(stderr.text(), /Config file not found/);
 

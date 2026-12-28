@@ -257,7 +257,7 @@ export class TokenBucket {
   constructor(ratePerMin, { now = Date.now(), capacity } = {}) {
     this.ratePerMin = typeof ratePerMin === 'number' && ratePerMin > 0 ? ratePerMin : 0;
     this.capacity = this.ratePerMin > 0
-      ? (typeof capacity === 'number' && capacity > 0 ? capacity : this.ratePerMin)
+      ? (typeof capacity === 'number' && capacity > 0 ? capacity : Math.max(1, this.ratePerMin))
       : Infinity;
     this.tokens = this.capacity;
     this.lastRefill = now;

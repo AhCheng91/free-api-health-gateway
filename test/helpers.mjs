@@ -8,13 +8,13 @@ import { startMockUpstreams } from './mock-upstreams.mjs';
 
 /** Placeholder keys — never real credentials. */
 export const FAKE_ENV = {
-  OK_KEY: 'sk-test-ok-0000',
-  OK2_KEY: 'sk-test-ok2-0000',
-  RL_KEY: 'sk-test-ratelimited-0000',
-  BROKEN_KEY: 'sk-test-broken-0000',
-  SLOW_KEY: 'sk-test-slow-0000',
-  AUTHFAIL_KEY: 'sk-test-authfail-0000',
-  BADREQ_KEY: 'sk-test-badrequest-0000',
+  OK_KEY: 'key-test-ok-0000',
+  OK2_KEY: 'key-test-ok2-0000',
+  RL_KEY: 'key-test-ratelimited-0000',
+  BROKEN_KEY: 'key-test-broken-0000',
+  SLOW_KEY: 'key-test-slow-0000',
+  AUTHFAIL_KEY: 'key-test-authfail-0000',
+  BADREQ_KEY: 'key-test-badrequest-0000',
 };
 
 /**

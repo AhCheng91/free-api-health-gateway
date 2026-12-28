@@ -11,12 +11,12 @@ import {
   OUTCOMES,
   classifyError,
   classifyStatus,
-  extractErrorMessage,
+  readErrorBody,
   isRetryableOutcome,
   tierOf,
 } from './health.mjs';
 import { buildReport } from './report.mjs';
-import { TokenBucket, selectCandidates } from './selector.mjs';
+import { TokenBucket, checkChannelEligibility, selectCandidates } from './selector.mjs';
 import { effectiveBreakerState, mergeProbe } from './state.mjs';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -52,6 +52,7 @@ export function createGateway({
   fetchImpl = globalThis.fetch,
   nowFn = Date.now,
   rand = Math.random,
+  trials = new Set(),
   onStateChange = null,
 }) {
   const startedAt = nowFn();
@@ -97,6 +98,12 @@ export function createGateway({
       return handleChatCompletions(req, res);
     }
 
+    const allowed = pathname === '/v1/chat/completions' ? 'POST'
+      : ['/v1/models', '/stats', '/healthz'].includes(pathname) ? 'GET' : null;
+    if (allowed) {
+      res.setHeader('allow', allowed);
+      return sendJson(res, 405, { error: { message: 'Method not allowed', type: 'method_not_allowed' } });
+    }
     return sendJson(res, 404, {
       error: { message: `Route not found: ${method} ${pathname}`, type: 'not_found' },
     });
@@ -177,9 +184,9 @@ export function createGateway({
       });
     }
 
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    if (!body || typeof body !== 'object' || Array.isArray(body) || (body.model != null && typeof body.model !== 'string')) {
       return sendJson(res, 400, {
-        error: { message: 'Request body must be a JSON object', type: 'invalid_request_error' },
+        error: { message: 'Expected a JSON object with an optional string model', type: 'invalid_request_error' },
       });
     }
 
@@ -211,6 +218,7 @@ export function createGateway({
     // Track downstream client disconnect so any in-flight upstream fetch is aborted.
     let clientAborted = false;
     let activeController = null;
+    let trial = null;
     const onClientAbort = () => {
       if (res.writableEnded) return;
       clientAborted = true;
@@ -234,12 +242,16 @@ export function createGateway({
 
         const attemptNow = nowFn();
         const st = states[channel.id];
-        if (st && st.cooldown_until > attemptNow) continue;
+        if (trials.has(channel.id) || !checkChannelEligibility(channel, st, attemptNow, policy).eligible) continue;
 
         if (buckets.has(channel.id) && !buckets.get(channel.id).tryTake(attemptNow)) {
           continue;
         }
 
+        if (effectiveBreakerState(st, policy, attemptNow) === 'half_open') {
+          trial = channel.id;
+          trials.add(trial);
+        }
         const upstreamBody = buildUpstreamPayload(body, model.id);
         const controller = new AbortController();
         activeController = controller;
@@ -255,11 +267,11 @@ export function createGateway({
         let upRes = null;
         let outcome = null;
         let httpStatus = null;
-        let errorMsg = null;
 
         try {
           upRes = await fetchImpl(`${channel.base_url}/chat/completions`, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               ...(channel.headers ?? {}),
               authorization: `Bearer ${key}`,
@@ -276,16 +288,15 @@ export function createGateway({
             return;
           }
           outcome = timedOut ? OUTCOMES.TIMEOUT : classifyError(err);
-          errorMsg = sanitizeSecret(err?.message ?? String(err), key);
         }
 
         const elapsedMs = Math.max(0, nowFn() - started);
 
         if (outcome === OUTCOMES.OK && upRes) {
           attempts.push({ channel: channel.id, status: httpStatus, outcome, ms: elapsedMs });
-          updateState(channel, { outcome: OUTCOMES.OK, status: httpStatus, latency_ms: elapsedMs }, nowFn());
 
-          const contentType = upRes.headers.get('content-type') || 'application/json';
+
+          const contentType = sanitizeSecret(upRes.headers.get('content-type') || 'application/json', key);
           const outHeaders = {
             'content-type': contentType,
             'x-fahg-channel': channel.id,
@@ -293,23 +304,34 @@ export function createGateway({
             'x-fahg-attempts': String(attempts.length),
             'x-fahg-outcome': OUTCOMES.OK,
           };
-          if (contentType.includes('text/event-stream')) {
+          if (contentType.toLowerCase().includes('text/event-stream')) {
             outHeaders['cache-control'] = 'no-cache';
             outHeaders.connection = 'keep-alive';
           }
 
           res.writeHead(httpStatus, outHeaders);
-          if (contentType.includes('text/event-stream') && typeof res.flushHeaders === 'function') {
+          if (contentType.toLowerCase().includes('text/event-stream') && typeof res.flushHeaders === 'function') {
             res.flushHeaders();
           }
 
           try {
             await streamResponseBody(upRes, res, () => clientAborted);
+            if (!clientAborted) {
+              // An older success must not clear a concurrent failure's cooldown.
+              if (states[channel.id] !== st && states[channel.id].consecutive_failures > 0) {
+                states[channel.id] = { ...states[channel.id], total_ok: states[channel.id].total_ok + 1 };
+                notifyChange();
+              } else {
+                updateState(channel, { outcome, status: httpStatus, latency_ms: elapsedMs }, nowFn());
+              }
+            }
           } catch (streamErr) {
             if (!clientAborted) {
+              updateState(channel, { outcome: timedOut ? OUTCOMES.TIMEOUT : classifyError(streamErr),
+                status: httpStatus, latency_ms: elapsedMs }, nowFn());
               safeLog(log, `Stream error on channel ${channel.id}: ${sanitizeSecret(streamErr?.message ?? String(streamErr), key)}`);
             }
-            if (!res.writableEnded) res.end();
+            if (!res.writableEnded) res.destroy();
           } finally {
             clearTimeout(timer);
             activeController = null;
@@ -317,24 +339,15 @@ export function createGateway({
           return;
         }
 
-        // Non-2xx or transport error: read short error message and release connection before next attempt.
-        clearTimeout(timer);
-        activeController = null;
-
-        if (upRes) {
-          if (outcome === OUTCOMES.BAD_REQUEST) {
-            // Client-side 4xx: forward upstream response directly without cooling down the channel.
-            const rawText = await upRes.text().catch(() => '');
-            const contentType = upRes.headers.get('content-type') || 'application/json';
+        // Keep the abort deadline active while reading a forwarded 4xx.
+        try {
+          if (upRes && outcome === OUTCOMES.BAD_REQUEST) {
+            const rawText = await readErrorBody(upRes, key).catch(() => '');
+            if (clientAborted) return;
             attempts.push({ channel: channel.id, status: httpStatus, outcome, ms: elapsedMs });
-            updateState(channel, {
-              outcome,
-              status: httpStatus,
-              latency_ms: elapsedMs,
-              error: rawText.slice(0, 200) || `HTTP ${httpStatus}`,
-            }, nowFn());
+            updateState(channel, { outcome, status: httpStatus, latency_ms: elapsedMs }, nowFn());
             res.writeHead(httpStatus, {
-              'content-type': contentType,
+              'content-type': sanitizeSecret(upRes.headers.get('content-type') || 'application/json', key),
               'x-fahg-channel': channel.id,
               'x-fahg-model': model.id,
               'x-fahg-attempts': String(attempts.length),
@@ -343,18 +356,22 @@ export function createGateway({
             res.end(rawText);
             return;
           }
-          errorMsg = await extractErrorMessage(upRes);
+          await upRes?.body?.cancel().catch(() => {});
+        } finally {
+          clearTimeout(timer);
+          activeController = null;
         }
-
+        if (clientAborted) return;
         attempts.push({ channel: channel.id, status: httpStatus, outcome, ms: elapsedMs });
         failedChannels.add(channel.id);
+        if (trial) trials.delete(trial);
+        trial = null;
 
         // Mark cooldown / failure state for retryable or channel-level failures (401/403/404/429/5xx/timeout/network).
         updateState(channel, {
           outcome,
           status: httpStatus,
           latency_ms: elapsedMs,
-          error: errorMsg,
         }, nowFn());
 
         safeLog(log, `Failover from ${channel.id} (${model.id}): outcome=${outcome} http=${httpStatus ?? '-'} ms=${elapsedMs}`);
@@ -367,6 +384,9 @@ export function createGateway({
 
       if (clientAborted || res.writableEnded) return;
 
+      if (!attempts.length) return sendJson(res, 503, {
+        error: { message: 'No upstream currently available', type: 'service_unavailable', reasons },
+      });
       return sendJson(res, 502, {
         error: {
           message: `All ${attempts.length} upstream attempt(s) failed`,
@@ -375,6 +395,7 @@ export function createGateway({
         attempts,
       });
     } finally {
+      if (trial) trials.delete(trial);
       req.off('aborted', onClientAbort);
       res.off('close', onClientAbort);
     }
@@ -390,6 +411,10 @@ export function createGateway({
       rand,
     );
     states[channel.id] = next;
+    notifyChange();
+  }
+
+  function notifyChange() {
     if (typeof onStateChange === 'function') {
       try {
         onStateChange(states);
@@ -429,13 +454,27 @@ async function streamResponseBody(upRes, res, isAborted) {
   }
 
   const nodeStream = Readable.fromWeb(upRes.body);
+  const sse = /^text\/event-stream/i.test(upRes.headers.get('content-type') ?? '');
+  let tail = '';
   try {
     for await (const chunk of nodeStream) {
       if (isAborted() || res.destroyed) {
         nodeStream.destroy();
         return;
       }
-      if (!res.write(chunk)) {
+      // Latin-1 gives a byte offset. Forward UTF-8 bytes unchanged even at split boundaries.
+      let end = chunk.length;
+      let done = false;
+      if (sse) {
+        const text = tail + chunk.toString('latin1');
+        const match = /(?:^|\n)data: ?\[DONE\]\r?\n\r?\n/.exec(text);
+        if (match) {
+          end = match.index + match[0].length - tail.length;
+          done = true;
+        }
+        tail = text.slice(-32);
+      }
+      if (!res.write(chunk.subarray(0, end))) {
         await new Promise((resolve) => {
           const onDone = () => {
             res.off('drain', onDone);
@@ -448,6 +487,7 @@ async function streamResponseBody(upRes, res, isAborted) {
           res.once('error', onDone);
         });
       }
+      if (done) break;
     }
     if (!res.writableEnded && !res.destroyed) {
       res.end();
@@ -471,6 +511,10 @@ function buildUpstreamPayload(body, modelId) {
   delete payload.need;
   delete payload.min_context;
   delete payload.tier;
+  delete payload.context;
+  delete payload.vision;
+  delete payload.json;
+  if (typeof payload.tools === 'boolean') delete payload.tools;
   return payload;
 }
 
@@ -484,10 +528,11 @@ async function readJsonBody(req, maxBytes) {
   const chunks = [];
   let total = 0;
 
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     total += chunk.length;
     if (total > maxBytes) {
       const err = new Error(`Request body exceeds ${maxBytes} bytes`);
+      req.resume();
       err.statusCode = 413;
       throw err;
     }
@@ -504,7 +549,7 @@ async function readJsonBody(req, maxBytes) {
   try {
     return JSON.parse(text);
   } catch (parseErr) {
-    const err = new Error(`Malformed JSON body: ${parseErr.message}`);
+    const err = new Error('Malformed JSON body');
     err.statusCode = 400;
     throw err;
   }

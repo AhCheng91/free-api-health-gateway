@@ -147,7 +147,7 @@ test('probeChannel reports a missing key by env var name and never echoes a key'
   const result = await probeChannel(channel, { timeout_ms: 100 }, { env: {} });
   assert.equal(result.outcome, OUTCOMES.AUTH_FAILED);
   assert.match(result.error, /OK_KEY/);
-  assert.doesNotMatch(result.error, /sk-/);
+  assert.doesNotMatch(result.error, /key-test/);
 });
 
 test('probeAll skips unconfigured channels and respects concurrency', async (t) => {

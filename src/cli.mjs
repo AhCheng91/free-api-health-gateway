@@ -21,14 +21,14 @@ import {
   formatReportJson,
   formatReportMarkdown,
 } from './report.mjs';
-import { loadState, mergeProbe, saveState, syncStates } from './state.mjs';
+import { createProbeCycle, loadState, mergeProbe, saveState, syncStates } from './state.mjs';
 
 const DEFAULT_CONFIG = 'config.json';
 const DEFAULT_STATE = '.fahg-state.json';
 
 const USAGE = `Usage:
   fahg probe  [--config <file>] [--state <file>] [--json] [--out <file>]
-  fahg serve  [--config <file>] [--state <file>] [--port <n>]
+  fahg serve  [--config <file>] [--state <file>] [--port <n>] [--no-initial-probe]
   fahg report [--config <file>] [--state <file>] [--format md|json] [--out <file>]
   fahg models [--config <file>] [--state <file>] [--json]
 `;
@@ -49,6 +49,14 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg.startsWith('--')) {
+      const name = arg.slice(2).split('=')[0];
+      if (!['config', 'state', 'json', 'format', 'out', 'port', 'no-initial-probe'].includes(name)) {
+        throw new Error(`Unknown flag --${name}`);
+      }
+      if (Object.hasOwn(flags, name)) throw new Error(`Duplicate flag --${name}`);
+      if (arg.endsWith('=') || (arg.includes('=') && ['json', 'no-initial-probe'].includes(name))) {
+        throw new Error(`Invalid value for --${name}`);
+      }
       const eq = arg.indexOf('=');
       if (eq !== -1) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
@@ -58,7 +66,7 @@ export function parseArgs(argv) {
           flags[key] = true;
         } else {
           const next = argv[i + 1];
-          if (next === undefined || next.startsWith('--')) {
+          if (!next || next.startsWith('-')) {
             throw new Error(`Flag --${key} requires a value`);
           }
           flags[key] = next;
@@ -74,6 +82,11 @@ export function parseArgs(argv) {
     }
   }
 
+  const commands = { json: ['probe', 'models'], format: ['report'], out: ['probe', 'report'],
+    port: ['serve'], 'no-initial-probe': ['serve'] };
+  for (const flag of Object.keys(flags)) {
+    if (commands[flag] && !commands[flag].includes(command)) throw new Error(`Unexpected flag --${flag}`);
+  }
   return { command, flags };
 }
 
@@ -115,33 +128,32 @@ export async function runCli(argv, io = {}) {
     return 0;
   }
 
+  if (!['probe', 'serve', 'models', 'report'].includes(command)) {
+    logErr(`Unknown command: ${command}`);
+    stderr.write(USAGE);
+    return 1;
+  }
   const configPath = typeof flags.config === 'string' ? flags.config : DEFAULT_CONFIG;
   const statePath = typeof flags.state === 'string' ? flags.state : DEFAULT_STATE;
 
-  let config;
   try {
-    config = loadConfig(configPath);
+    const config = loadConfig(configPath);
+    if (command === 'probe') {
+      return await runProbe({ config, statePath, flags, stdout, logErr, env, fetchImpl, nowFn, rand });
+    }
+    if (command === 'report') {
+      return await runReport({ config, statePath, flags, stdout, logErr, env, nowFn });
+    }
+    if (command === 'models') {
+      return await runModels({ config, statePath, flags, stdout, logErr, env });
+    }
+    if (command === 'serve') {
+      return await runServe({ config, statePath, flags, stdout, logErr, env, fetchImpl, nowFn, rand });
+    }
   } catch (err) {
     logErr(`Error: ${err.message}`);
     return 1;
   }
-
-  if (command === 'probe') {
-    return runProbe({ config, statePath, flags, stdout, logErr, env, fetchImpl, nowFn, rand });
-  }
-  if (command === 'report') {
-    return runReport({ config, statePath, flags, stdout, logErr, env, nowFn });
-  }
-  if (command === 'models') {
-    return runModels({ config, statePath, flags, stdout, logErr, env });
-  }
-  if (command === 'serve') {
-    return runServe({ config, statePath, flags, stdout, logErr, env, fetchImpl, nowFn, rand });
-  }
-
-  logErr(`Unknown command: ${command}`);
-  stderr.write(USAGE);
-  return 1;
 }
 
 async function runProbe({ config, statePath, flags, stdout, logErr, env, fetchImpl, nowFn, rand }) {
@@ -250,7 +262,7 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
   const effectiveConfig = { ...config };
   if (flags.port !== undefined) {
     const parsedPort = Number(flags.port);
-    if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+    if (!/^\d+$/.test(flags.port) || !Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
       logErr(`Error: --port must be an integer 0-65535, got ${JSON.stringify(flags.port)}`);
       return 1;
     }
@@ -268,21 +280,8 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
     }
   };
 
-  const runProbeCycle = async () => {
-    const results = await probeAll(effectiveConfig.channels, effectiveConfig.probe, { env, fetchImpl, nowFn });
-    for (const ch of effectiveConfig.channels) {
-      const res = results.get(ch.id);
-      if (!res) continue;
-      states[ch.id] = mergeProbe(
-        states[ch.id],
-        { ...res, is_probe: true, has_models: ch.models.length > 0 },
-        effectiveConfig.policy,
-        res.probed_at ?? nowFn(),
-        rand,
-      );
-    }
-    persist();
-  };
+  const trials = new Set();
+  const runProbeCycle = createProbeCycle(effectiveConfig, states, { trials, persist, env, fetchImpl, nowFn, rand });
 
   if (!flags['no-initial-probe']) {
     await runProbeCycle();
@@ -296,6 +295,7 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
     fetchImpl,
     nowFn,
     rand,
+    trials,
     onStateChange: persist,
   });
 

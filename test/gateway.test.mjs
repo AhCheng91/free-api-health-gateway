@@ -262,7 +262,7 @@ test('the upstream never receives the client key and always receives the channel
   await res.text();
   assert.equal(res.status, 200);
   // The mock echoes nothing about auth, so assert on the state/log surface instead:
-  assert.doesNotMatch(JSON.stringify(g.logs), /sk-test-ok-0000/);
+  assert.doesNotMatch(JSON.stringify(g.logs), /key-test-ok-0000/);
   assert.doesNotMatch(JSON.stringify(g.logs), /client-secret-should-not-leak/);
 });
 

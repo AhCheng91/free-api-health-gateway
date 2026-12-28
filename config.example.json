@@ -19,7 +19,7 @@
   "channels": [
     {
       "id": "groq",
-      "label": "Groq free tier (set GROQ_API_KEY=sk-demo-xxxxxxxx)",
+      "label": "Groq free tier",
       "base_url": "https://api.groq.com/openai/v1",
       "api_key_env": "GROQ_API_KEY",
       "models": [
@@ -42,7 +42,7 @@
     },
     {
       "id": "openrouter",
-      "label": "OpenRouter free tier (set OPENROUTER_API_KEY=sk-demo-xxxxxxxx)",
+      "label": "OpenRouter free tier",
       "base_url": "https://openrouter.ai/api/v1",
       "api_key_env": "OPENROUTER_API_KEY",
       "models": [
@@ -58,7 +58,7 @@
     },
     {
       "id": "cerebras",
-      "label": "Cerebras free tier (set CEREBRAS_API_KEY=sk-demo-xxxxxxxx)",
+      "label": "Cerebras free tier",
       "base_url": "https://api.cerebras.ai/v1",
       "api_key_env": "CEREBRAS_API_KEY",
       "models": [

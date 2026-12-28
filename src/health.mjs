@@ -108,12 +108,12 @@ export function computeCooldownSeconds(outcome, counts = {}, policy = {}, rand =
 
   if (outcome === OUTCOMES.RATE_LIMITED) {
     const n = Math.max(1, counts.consecutive_429 ?? 1);
-    return applyJitter(expBackoff(base, max, n), rand);
+    return Math.min(max, applyJitter(expBackoff(base, max, n), rand));
   }
 
   if (outcome === OUTCOMES.SERVER_ERROR) {
     const n = Math.max(1, counts.consecutive_server_errors ?? counts.consecutive_failures ?? 1);
-    return applyJitter(expBackoff(base, max, n), rand);
+    return Math.min(max, applyJitter(expBackoff(base, max, n), rand));
   }
 
   // timeout, network_error, not_found, bad_request
@@ -258,6 +258,7 @@ export async function probeChannel(channel, probeConfig = {}, options = {}) {
   };
 
   const init = {
+    redirect: 'error',
     method: useChat ? 'POST' : 'GET',
     headers,
   };
@@ -283,12 +284,9 @@ export async function probeChannel(channel, probeConfig = {}, options = {}) {
     const res = await fetchImpl(url, init);
     const latency_ms = Math.max(0, nowFn() - startedAt);
     const outcome = classifyStatus(res.status);
-    let error = null;
-    if (outcome !== OUTCOMES.OK) {
-      error = await extractErrorMessage(res);
-    } else if (res.body && typeof res.body.cancel === 'function') {
-      await res.body.cancel().catch(() => {});
-    }
+    // Error bodies can contain credentials, prompts or an unbounded stream.
+    const error = outcome === OUTCOMES.OK ? null : `HTTP ${res.status}`;
+    await res.body?.cancel?.().catch(() => {});
     return {
       outcome,
       status: res.status,
@@ -299,7 +297,7 @@ export async function probeChannel(channel, probeConfig = {}, options = {}) {
   } catch (err) {
     const latency_ms = Math.max(0, nowFn() - startedAt);
     const outcome = classifyError(err);
-    const message = sanitizeErrorMessage(err, key);
+    const message = describeOutcome({ outcome, latency_ms });
     return {
       outcome,
       status: null,
@@ -360,7 +358,7 @@ export async function probeAll(channels, probeConfig = {}, options = {}) {
  */
 export async function extractErrorMessage(res) {
   try {
-    const text = await res.text();
+    const text = await readErrorBody(res);
     if (!text) return `HTTP ${res.status}`;
     try {
       const parsed = JSON.parse(text);
@@ -377,8 +375,28 @@ export async function extractErrorMessage(res) {
   }
 }
 
+// Limit even chunked upstream errors. Never forward a truncated credential.
+export async function readErrorBody(res, secret) {
+  if (!res.body) return '';
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of res.body) {
+    bytes += chunk.length;
+    if (bytes > 65536) return JSON.stringify({ error: { message: `HTTP ${res.status}` } });
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!secret) return text;
+  const redact = value => value.split(secret).join('[REDACTED]');
+  try {
+    const decoded = JSON.stringify(JSON.parse(text));
+    if (decoded.includes(secret)) return redact(decoded);
+  } catch { /* plain text */ }
+  return redact(text);
+}
+
 function expBackoff(base, max, attempt) {
-  const exp = Math.min(attempt - 1, 30);
+  const exp = Math.min(attempt - 1, 1024);
   return Math.min(base * (2 ** exp), max);
 }
 
@@ -399,16 +417,6 @@ function isTimeoutError(err) {
   }
   if (err.cause && err.cause !== err) return isTimeoutError(err.cause);
   return false;
-}
-
-function sanitizeErrorMessage(err, secret) {
-  let msg = (err && typeof err === 'object' && typeof err.message === 'string' && err.message)
-    ? err.message
-    : String(err ?? 'Unknown error');
-  if (secret && msg.includes(secret)) {
-    msg = msg.split(secret).join('[REDACTED]');
-  }
-  return truncate(msg, 200);
 }
 
 function truncate(str, maxLen) {

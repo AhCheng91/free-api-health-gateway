@@ -113,12 +113,12 @@ test('state round-trips through disk and never contains key material', () => {
       rl: mergeProbe(createChannelState('rl'), { outcome: OUTCOMES.RATE_LIMITED, status: 429 }, POLICY, 1_000, noJitter),
     };
     // Inject a secret-looking field: saveState must only persist known telemetry fields.
-    states.ok.api_key = 'sk-test-leak-canary';
+    states.ok.api_key = 'key-test-leak-canary';
     saveState(file, states);
 
     const text = readFileSync(file, 'utf8');
-    assert.doesNotMatch(text, /sk-test-leak-canary/, 'arbitrary fields are not serialised');
-    assert.doesNotMatch(text, /sk-/, 'no key-shaped string is written');
+    assert.doesNotMatch(text, /key-test-leak-canary/, 'arbitrary fields are not serialised');
+    assert.doesNotMatch(text, /key-test-/, 'the test key placeholder is not written');
 
     const loaded = loadState(file);
     assert.equal(loaded.ok.status, 'healthy');
@@ -160,7 +160,7 @@ test('syncStates marks unconfigured and model-less channels and keeps counters',
     gone: createChannelState('gone'),
   };
 
-  const states = syncStates(config.channels, existing, { OK_KEY: 'sk-test-ok-0000' });
+  const states = syncStates(config.channels, existing, { OK_KEY: 'key-test-ok-0000' });
   assert.equal(states.ok.total_ok, 7, 'counters carry over');
   assert.equal(states.ratelimited.status, 'unconfigured');
   assert.equal(states.gone, undefined, 'channels removed from config are dropped');

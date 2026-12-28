@@ -1,7 +1,7 @@
 {
   "name": "free-api-health-gateway",
-  "version": "0.1.0",
-  "description": "Health checks and 429-proof failover for pools of free-tier OpenAI-compatible APIs.",
+  "version": "0.2.0",
+  "description": "Health checks and health-aware failover for pools of free-tier OpenAI-compatible APIs.",
   "type": "module",
   "bin": {
     "fahg": "bin/fahg.mjs"
@@ -29,6 +29,8 @@
     "bin",
     "src",
     "examples",
+    "test/mock-upstreams.mjs",
+    "CHANGELOG.md",
     "config.example.json",
     "README.md",
     "LICENSE"

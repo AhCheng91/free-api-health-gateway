@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from '
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { isConfigured } from './config.mjs';
-import { OUTCOMES, computeCooldownMs, describeOutcome } from './health.mjs';
+import { OUTCOMES, computeCooldownMs, describeOutcome, probeAll } from './health.mjs';
 
 /**
  * Create a fresh initial state object for a channel.
@@ -168,7 +168,7 @@ export function mergeProbe(state, result, policy = {}, now = Date.now(), rand = 
       last_probe_at: now,
       latency_ms: latencyMs,
       last_http_status: httpStatus,
-      last_error: result?.error ?? describeOutcome(result),
+      last_error: describeOutcome({ outcome, status: httpStatus, latency_ms: latencyMs }),
     };
   }
 
@@ -193,7 +193,7 @@ export function mergeProbe(state, result, policy = {}, now = Date.now(), rand = 
   const breakerFailures = prev.breaker.failures + 1;
 
   let nextBreaker;
-  if (currentBreakerState === 'half_open' || breakerFailures >= threshold) {
+  if (currentBreakerState !== 'closed' || breakerFailures >= threshold) {
     // Either threshold reached or a half-open probe failed: open (or re-open) the breaker.
     nextBreaker = {
       state: 'open',
@@ -232,7 +232,7 @@ export function mergeProbe(state, result, policy = {}, now = Date.now(), rand = 
     total_429,
     total_timeouts,
     last_http_status: httpStatus,
-    last_error: result?.error ?? describeOutcome(result),
+    last_error: describeOutcome({ outcome, status: httpStatus, latency_ms: latencyMs }),
     breaker: nextBreaker,
   };
 }
@@ -268,13 +268,13 @@ export function loadState(path, log) {
       : parsed;
     const out = {};
     for (const [id, value] of Object.entries(source)) {
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (validId(id) && value && typeof value === 'object' && !Array.isArray(value)) {
         out[id] = normalizeChannelState(id, value);
       }
     }
     return out;
   } catch (err) {
-    if (typeof log === 'function') log(`Warning: corrupt state file ${path} (${err.message}); starting fresh.`);
+    if (typeof log === 'function') log(`Warning: corrupt state file ${path}; starting fresh.`);
     return {};
   }
 }
@@ -289,7 +289,7 @@ export function loadState(path, log) {
 export function saveState(path, states) {
   const safe = {};
   for (const [id, st] of Object.entries(states ?? {})) {
-    if (st && typeof st === 'object') {
+    if (validId(id) && st && typeof st === 'object') {
       safe[id] = normalizeChannelState(id, st);
     }
   }
@@ -312,17 +312,35 @@ export function saveState(path, states) {
   }
 }
 
+function validId(id) {
+  return /^[a-z0-9][a-z0-9_-]*$/.test(id) && !['constructor', 'prototype'].includes(id);
+}
+
+function timestamp(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 8640000000000000 ? value : null;
+}
+
+// Only persist gateway-generated descriptions, never legacy provider text.
+function safeDescription(raw) {
+  if (typeof raw.last_error !== 'string') return null;
+  for (const outcome of Object.values(OUTCOMES)) {
+    const text = describeOutcome({ outcome, status: numberOrNull(raw.last_http_status), latency_ms: numberOrNull(raw.latency_ms) });
+    if (raw.last_error === text) return text;
+  }
+  return null;
+}
+
 function normalizeChannelState(id, raw) {
   const breakerIn = raw?.breaker && typeof raw.breaker === 'object' ? raw.breaker : {};
   const breakerState = ['closed', 'open', 'half_open'].includes(breakerIn.state) ? breakerIn.state : 'closed';
 
   return {
-    id: typeof raw.id === 'string' && raw.id ? raw.id : id,
-    status: typeof raw.status === 'string' ? raw.status : 'unknown',
-    last_probe_at: numberOrNull(raw.last_probe_at),
-    last_ok_at: numberOrNull(raw.last_ok_at),
+    id,
+    status: ['healthy', 'unconfigured', 'cooldown', 'no-models', 'dead'].includes(raw.status) ? raw.status : 'unknown',
+    last_probe_at: timestamp(raw.last_probe_at),
+    last_ok_at: timestamp(raw.last_ok_at),
     latency_ms: numberOrNull(raw.latency_ms),
-    cooldown_until: typeof raw.cooldown_until === 'number' && Number.isFinite(raw.cooldown_until) ? raw.cooldown_until : 0,
+    cooldown_until: timestamp(raw.cooldown_until) ?? 0,
     consecutive_failures: nonNegInt(raw.consecutive_failures),
     consecutive_429: nonNegInt(raw.consecutive_429),
     consecutive_server_errors: nonNegInt(raw.consecutive_server_errors),
@@ -331,10 +349,10 @@ function normalizeChannelState(id, raw) {
     total_429: nonNegInt(raw.total_429),
     total_timeouts: nonNegInt(raw.total_timeouts),
     last_http_status: numberOrNull(raw.last_http_status),
-    last_error: typeof raw.last_error === 'string' ? raw.last_error : null,
+    last_error: safeDescription(raw),
     breaker: {
       state: breakerState,
-      opened_at: numberOrNull(breakerIn.opened_at),
+      opened_at: breakerState === 'open' ? timestamp(breakerIn.opened_at) ?? 0 : timestamp(breakerIn.opened_at),
       failures: nonNegInt(breakerIn.failures),
     },
   };
@@ -355,4 +373,40 @@ function numberOrNull(v) {
 
 function nonNegInt(v) {
   return Number.isInteger(v) && v >= 0 ? v : 0;
+}
+
+// Reserve recovery trials across scheduled checks and live traffic. State objects
+// are replaced on each update, so an older check cannot undo a newer result.
+export function createProbeCycle(config, states, { trials, persist, nowFn = Date.now, rand, ...options }) {
+  let running = false;
+  return async function runProbeCycle() {
+    if (running) return;
+    running = true;
+    const before = { ...states };
+    const reserved = [];
+    try {
+      const now = nowFn();
+      const channels = config.channels.filter(({ id }) => {
+        const state = before[id];
+        const breaker = effectiveBreakerState(state, config.policy, now);
+        if (trials.has(id) || state.cooldown_until > now || breaker === 'open') return false;
+        if (breaker === 'half_open') {
+          trials.add(id);
+          reserved.push(id);
+        }
+        return true;
+      });
+      const results = await probeAll(channels, config.probe, { ...options, nowFn });
+      for (const ch of channels) {
+        const result = results.get(ch.id);
+        if (!result || states[ch.id] !== before[ch.id]) continue;
+        states[ch.id] = mergeProbe(before[ch.id], { ...result, is_probe: true, has_models: ch.models.length > 0 },
+          config.policy, result.probed_at, rand);
+      }
+      persist();
+    } finally {
+      running = false;
+      for (const id of reserved) trials.delete(id);
+    }
+  };
 }
