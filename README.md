@@ -1,5 +1,7 @@
 # Free API Health Gateway
 
+> The core here is free (MIT). The $5 [packaged skill](https://www.agensi.io/skills/free-api-health-gateway-for-claude-code-and-openai) on Agensi adds a Claude Code / Anthropic Messages endpoint, tier routing and daily reports.
+
 **Free-tier LLM APIs are cheap and flaky. This is the 200-line layer that stops them from
 breaking your agent: probe every channel, demote the ones answering 429, and fail over
 in-flight so your client never sees an error.**
@@ -253,6 +255,6 @@ coding / general, by header, model alias or inference), per-day metrics and a **
 report** with "what to do next" recommendations, tool-call translation both ways, and a
 `doctor` command that says exactly which channel is misconfigured.
 
-→ **[Free API Health Gateway — full skill ($5 on Agensi)](https://www.agensi.io/skills/free-api-health-gateway)**
+→ **[Free API Health Gateway — full skill ($5 on Agensi)](https://www.agensi.io/skills/free-api-health-gateway-for-claude-code-and-openai)**
 
 The open-source core here stays free and MIT-licensed either way.
