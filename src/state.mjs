@@ -8,7 +8,8 @@
 import { readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { isConfigured } from './config.mjs';
+import { isConfigured, validId } from './config.mjs';
+import { normalizeAlertState } from './alerts.mjs';
 import { OUTCOMES, computeCooldownMs, describeOutcome, probeAll } from './health.mjs';
 
 /**
@@ -30,6 +31,10 @@ export function createChannelState(id, { configured = true, hasModels = true } =
     last_probe_at: null,
     last_ok_at: null,
     latency_ms: null,
+    ttft_ms: null,
+    chunks_per_second: null,
+    last_stream_ok: null,
+    last_malformed_chunks: 0,
     cooldown_until: 0,
     consecutive_failures: 0,
     consecutive_429: 0,
@@ -69,6 +74,7 @@ export function syncStates(channels, existing = {}, env = process.env) {
       out[ch.id] = {
         ...createChannelState(ch.id, { configured: false, hasModels }),
         ...(prev ? pickCounters(prev) : {}),
+        ...(prev ? streamFields(prev) : {}),
         status: 'unconfigured',
       };
       continue;
@@ -133,6 +139,15 @@ export function effectiveBreakerState(state, policy = {}, now = Date.now()) {
  */
 export function mergeProbe(state, result, policy = {}, now = Date.now(), rand = Math.random) {
   const prev = normalizeChannelState(state?.id ?? 'unknown', state ?? {});
+  // A live response or a catalog check has no new streaming measurements.
+  if (result?.clean_end !== undefined || result?.ttft_ms !== undefined) {
+    Object.assign(prev, streamFields({
+      ttft_ms: result.ttft_ms,
+      chunks_per_second: result.tokens_per_second,
+      last_stream_ok: result.clean_end,
+      last_malformed_chunks: result.malformed_chunks,
+    }));
+  }
   const outcome = result?.outcome ?? OUTCOMES.NETWORK_ERROR;
   const httpStatus = typeof result?.status === 'number' ? result.status : null;
   const latencyMs = typeof result?.latency_ms === 'number' ? Math.round(result.latency_ms) : prev.latency_ms;
@@ -237,46 +252,108 @@ export function mergeProbe(state, result, policy = {}, now = Date.now(), rand = 
   };
 }
 
-/**
- * Load persisted channel states from a JSON file.
- *
- * If the file does not exist or is corrupt, returns an empty object `{}` and logs a warning
- * via `log` without throwing.
- *
- * @param {string} path File path to read.
- * @param {(msg:string) => void} [log] Optional logger for warnings.
- * @returns {Record<string, object>} Map of channel id -> ChannelState.
- */
-export function loadState(path, log) {
+const outcomes = new Set(Object.values(OUTCOMES));
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const duration = value => Number.isFinite(value) && value >= 0 && value <= 2147483647 ? value : null;
+
+function streamFields(raw) {
+  const rate = raw.chunks_per_second;
+  const count = raw.last_malformed_chunks;
+  return {
+    ttft_ms: duration(raw.ttft_ms),
+    chunks_per_second: Number.isFinite(rate) && rate >= 0 && rate <= Number.MAX_SAFE_INTEGER ? rate : null,
+    last_stream_ok: typeof raw.last_stream_ok === 'boolean' ? raw.last_stream_ok : null,
+    last_malformed_chunks: Number.isSafeInteger(count) && count >= 0 ? count : 0,
+  };
+}
+
+function normalizeSnapshot(snapshot) {
+  if (!record(snapshot) || timestamp(snapshot.at) == null || !record(snapshot.entries)) return null;
+  const entries = {};
+  for (const [id, item] of Object.entries(snapshot.entries)) {
+    if (!validId(id) || !record(item) || !outcomes.has(item.outcome)) continue;
+    const { outcome, http } = item;
+    entries[id] = {
+      outcome, ok: outcome === OUTCOMES.OK,
+      http: Number.isInteger(http) && http >= 100 && http <= 599 ? http : null,
+      latency_ms: duration(item.latency_ms), ttft_ms: duration(item.ttft_ms),
+    };
+  }
+  return { at: snapshot.at, entries };
+}
+
+function normalizeHistory(history) {
+  if (!Array.isArray(history)) return [];
+  return history.map(normalizeSnapshot).filter(Boolean).sort((a, b) => a.at - b.at).slice(-500);
+}
+
+export function snapshotFromResults(results, at) {
+  const entries = {};
+  for (const [id, result] of results) {
+    if (!result || !validId(id)) continue;
+    const { outcome, status, latency_ms, ttft_ms } = result;
+    entries[id] = { outcome, ok: outcome === OUTCOMES.OK, http: status, latency_ms, ttft_ms: ttft_ms ?? null };
+  }
+  return { at, entries };
+}
+
+/** Mutate the shared history array so readers always see the latest cycle. */
+export function appendHistory(history, snapshot, limit = 24) {
+  const safe = normalizeSnapshot(snapshot);
+  if (safe) {
+    const outOfOrder = history.at(-1)?.at > safe.at;
+    history.push(safe);
+    // A clock correction must not make the in-memory window disagree with disk.
+    if (outOfOrder) history.sort((a, b) => a.at - b.at);
+  }
+  const size = Number.isInteger(limit) ? Math.min(500, Math.max(limit, 1)) : 24;
+  if (history.length > size) history.splice(0, history.length - size);
+  return history;
+}
+
+/** Load both the old bare map and version 1 files with optional history and alerts. */
+export function loadLedger(path, log) {
+  const empty = { channels: {}, history: [], alerts: {} };
   let raw;
   try {
     raw = readFileSync(path, 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') return {};
-    if (typeof log === 'function') log(`Warning: cannot read state file ${path}: ${err.message}; starting fresh.`);
-    return {};
+    if (err.code !== 'ENOENT') log?.(`Warning: cannot read state file ${path}: ${err.message}; starting fresh.`);
+    return empty;
   }
 
+  let parsed;
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      if (typeof log === 'function') log(`Warning: state file ${path} has unexpected shape; starting fresh.`);
-      return {};
-    }
-    const source = (parsed.channels && typeof parsed.channels === 'object' && !Array.isArray(parsed.channels))
-      ? parsed.channels
-      : parsed;
-    const out = {};
-    for (const [id, value] of Object.entries(source)) {
-      if (validId(id) && value && typeof value === 'object' && !Array.isArray(value)) {
-        out[id] = normalizeChannelState(id, value);
-      }
-    }
-    return out;
-  } catch (err) {
-    if (typeof log === 'function') log(`Warning: corrupt state file ${path}; starting fresh.`);
-    return {};
+    parsed = JSON.parse(raw);
+  } catch {
+    log?.(`Warning: corrupt state file ${path}; starting fresh.`);
+    return empty;
   }
+  if (!record(parsed)) {
+    log?.(`Warning: state file ${path} has unexpected shape; starting fresh.`);
+    return empty;
+  }
+  const wrapped = Object.hasOwn(parsed, 'channels') || typeof parsed.version === 'number' || Array.isArray(parsed.history);
+  const source = wrapped ? parsed.channels : parsed;
+  const channels = {};
+  if (record(source)) {
+    for (const [id, value] of Object.entries(source)) {
+      if (validId(id) && record(value)) channels[id] = normalizeChannelState(id, value);
+    }
+  }
+  return {
+    channels,
+    history: normalizeHistory(parsed.history),
+    alerts: wrapped ? normalizeAlertState(parsed.alerts) : {},
+  };
+}
+
+export function loadState(path, log) {
+  return loadLedger(path, log).channels;
+}
+
+export function loadHistory(path, log) {
+  return loadLedger(path, log).history;
 }
 
 /**
@@ -285,8 +362,10 @@ export function loadState(path, log) {
  *
  * @param {string} path Destination file path.
  * @param {Record<string, object>} states Map of channel id -> ChannelState.
+ * @param {object[]} [history] Chronological probe snapshots.
+ * @param {object|null} [alerts] Alert transition state by rule and channel.
  */
-export function saveState(path, states) {
+export function saveState(path, states, history = [], alerts = null) {
   const safe = {};
   for (const [id, st] of Object.entries(states ?? {})) {
     if (validId(id) && st && typeof st === 'object') {
@@ -296,8 +375,12 @@ export function saveState(path, states) {
 
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
-  const tmpPath = join(dir, `.fahg-state.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-  const payload = JSON.stringify({ version: 1, channels: safe }, null, 2) + '\n';
+  const tmpPath = join(dir, `fahg-state.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  const ledger = { version: 1, channels: safe };
+  const cycles = normalizeHistory(history);
+  if (cycles.length) ledger.history = cycles;
+  if (alerts != null) ledger.alerts = normalizeAlertState(alerts);
+  const payload = JSON.stringify(ledger, null, 2) + '\n';
 
   try {
     writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
@@ -310,10 +393,6 @@ export function saveState(path, states) {
     }
     throw new Error(`Failed to save state to ${path}: ${err.message}`);
   }
-}
-
-function validId(id) {
-  return /^[a-z0-9][a-z0-9_-]*$/.test(id) && !['constructor', 'prototype'].includes(id);
 }
 
 function timestamp(value) {
@@ -340,6 +419,7 @@ function normalizeChannelState(id, raw) {
     last_probe_at: timestamp(raw.last_probe_at),
     last_ok_at: timestamp(raw.last_ok_at),
     latency_ms: numberOrNull(raw.latency_ms),
+    ...streamFields(raw),
     cooldown_until: timestamp(raw.cooldown_until) ?? 0,
     consecutive_failures: nonNegInt(raw.consecutive_failures),
     consecutive_429: nonNegInt(raw.consecutive_429),
@@ -377,7 +457,10 @@ function nonNegInt(v) {
 
 // Reserve recovery trials across scheduled checks and live traffic. State objects
 // are replaced on each update, so an older check cannot undo a newer result.
-export function createProbeCycle(config, states, { trials, persist, nowFn = Date.now, rand, ...options }) {
+export function createProbeCycle(config, states, {
+  trials = new Set(), persist = () => {}, nowFn = Date.now, rand,
+  history, historyLimit = config.probe?.history_cycles, ...options
+} = {}) {
   let running = false;
   return async function runProbeCycle() {
     if (running) return;
@@ -403,6 +486,7 @@ export function createProbeCycle(config, states, { trials, persist, nowFn = Date
         states[ch.id] = mergeProbe(before[ch.id], { ...result, is_probe: true, has_models: ch.models.length > 0 },
           config.policy, result.probed_at, rand);
       }
+      if (history) appendHistory(history, snapshotFromResults(results, nowFn()), historyLimit);
       persist();
     } finally {
       running = false;

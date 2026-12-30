@@ -1,11 +1,12 @@
 /**
- * Health and statistics report generation (JSON, Markdown, and fixed-width CLI table).
+ * Health and statistics report generation (JSON, Markdown, HTML and text).
  *
  * Reports never include API keys, env var values, or custom headers.
  * @module report
  */
 
 import { describeOutcome, OUTCOMES } from './health.mjs';
+import { buildHeatmap, formatHeatmapGrid, heatmapStats } from './heatmap.mjs';
 import { effectiveBreakerState } from './state.mjs';
 
 /**
@@ -15,9 +16,10 @@ import { effectiveBreakerState } from './state.mjs';
  * @param {object} config Normalised config.
  * @param {Record<string, object>} states Map of channelId -> ChannelState.
  * @param {number} [now=Date.now()] Current timestamp in ms.
+ * @param {object[]} [history] Chronological probe snapshots.
  * @returns {object} Machine-readable report object.
  */
-export function buildReport(config, states, now = Date.now()) {
+export function buildReport(config, states, now = Date.now(), history = []) {
   const policy = config?.policy ?? {};
   const channels = [];
 
@@ -78,6 +80,10 @@ export function buildReport(config, states, now = Date.now()) {
       status: st.status,
       breaker: breakerState,
       latency_ms: st.latency_ms ?? null,
+      ttft_ms: st.ttft_ms ?? null,
+      chunks_per_second: st.chunks_per_second ?? null,
+      last_stream_ok: st.last_stream_ok ?? null,
+      last_malformed_chunks: st.last_malformed_chunks ?? 0,
       last_http_status: st.last_http_status ?? null,
       last_probe_at: st.last_probe_at != null ? new Date(st.last_probe_at).toISOString() : null,
       last_ok_at: st.last_ok_at != null ? new Date(st.last_ok_at).toISOString() : null,
@@ -98,6 +104,7 @@ export function buildReport(config, states, now = Date.now()) {
     generated_at: new Date(now).toISOString(),
     totals,
     channels,
+    heatmap: buildHeatmap(config, history),
   };
 }
 
@@ -137,6 +144,13 @@ export function formatReportMarkdown(report) {
     const cooldown = ch.cooldown_remaining_s > 0 ? `${ch.cooldown_remaining_s}s` : '-';
     const err = escapeMd(ch.last_error ?? '-');
     lines.push(`| ${escapeMd(ch.id)} | ${ch.status} | ${ch.breaker} | ${latency} | ${http} | ${counts} | ${cooldown} | ${err} |`);
+  }
+
+  if (report.heatmap?.cycles > 0) {
+    const [headers, ...rows] = heatmapStats(report.heatmap);
+    const row = cells => `| ${cells.map(escapeMd).join(' | ')} |`;
+    lines.push('', '## Latency heatmap', '', '```text', formatHeatmapGrid(report.heatmap), '```', '',
+      row(headers), row(headers.map(() => '---')), ...rows.map(row));
   }
 
   return lines.join('\n') + '\n';
@@ -198,4 +212,100 @@ function summarizeChannel(ch, st, cooldownRemainingS) {
 
 function escapeMd(text) {
   return String(text).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+function escapeHtml(value) {
+  const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  return String(value).replace(/[&<>"']/g, ch => entities[ch]);
+}
+
+function htmlTable([headings, ...rows]) {
+  const head = headings.map(title => `<th scope="col">${escapeHtml(title)}</th>`).join('');
+  const body = rows.map(([id, ...cells]) => `<tr><th scope="row">${escapeHtml(id)}</th>${
+    cells.map(cell => `<td>${escapeHtml(cell)}</td>`).join('')
+  }</tr>`).join('\n');
+  return `<div class="scroll"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function htmlGrid(heatmap) {
+  const legend = heatmap.buckets.map(({ index, label }) =>
+    `<span><b class="b${escapeHtml(index)}">${escapeHtml(index)}</b> ${escapeHtml(label)}</span>`).join('');
+  const rows = heatmap.channels.map(({ id, cells }) => {
+    const bars = cells.map(cell => {
+      if (cell?.bucket == null) return '<b title="No latency sample">.</b>';
+      const title = [new Date(cell.at).toISOString(), `${cell.latency_ms}ms`,
+        cell.ok ? 'OK' : 'Failed', cell.http == null ? '' : `HTTP ${cell.http}`,
+        cell.ttft_ms == null ? '' : `TTFT ${cell.ttft_ms}ms`].filter(Boolean).join(' · ');
+      return `<b class="b${escapeHtml(cell.bucket)}" title="${escapeHtml(title)}">${escapeHtml(cell.bucket)}</b>`;
+    }).join('');
+    return `<tr><th scope="row">${escapeHtml(id)}</th><td>${bars}</td></tr>`;
+  });
+  const grid = heatmap.cycles
+    ? `<div class="scroll"><table class="grid"><tbody>${rows.join('\n')}</tbody></table></div>`
+    : '<p>No probe cycles recorded yet.</p>';
+  return `<div class="legend">${legend}<span><b>.</b> Missing</span></div>${grid}`;
+}
+
+/** A static export by default. Only the gateway opts into automatic refresh. */
+export function formatReportHtml(report, { refresh = false, alerts = null } = {}) {
+  const { totals, channels, heatmap } = report;
+  const ms = value => value == null ? '—' : `${value}ms`;
+  const cards = [
+    ['Healthy', `${totals.healthy} / ${totals.channels}`], ['Cooldown', totals.cooldown], ['Dead', totals.dead],
+    ['Successful', totals.total_ok], ['Failed', totals.total_failed], ['HTTP 429', totals.total_429],
+  ];
+  if (alerts) cards.push(['Active alerts', Object.values(alerts).filter(item => item.active).length]);
+  const summary = cards.map(([label, value]) =>
+    `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('');
+  const statuses = [
+    ['Channel', 'Label', 'Status', 'Breaker', 'Latency', 'TTFT', 'HTTP', 'OK / Fail', 'Last error'],
+    ...channels.map(ch => [
+      ch.id, ch.label, ch.status, ch.breaker, ms(ch.latency_ms), ms(ch.ttft_ms), ch.last_http_status ?? '—',
+      `${ch.total_ok} / ${ch.total_failed}`, ch.last_error ?? '—',
+    ]),
+  ];
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${refresh ? '<meta http-equiv="refresh" content="15">' : ''}
+<title>Free API Health Gateway</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f9;color:#192b3c;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1240px;margin:auto;padding:clamp(16px,4vw,48px)}
+h1,h2{letter-spacing:-.03em;line-height:1.2;margin:0}
+h1{font-size:clamp(24px,4vw,36px)}
+h2{font-size:21px;margin:32px 0 12px}
+p,dt{color:#465f73;margin:6px 0 16px}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px}
+dl div,.scroll{border:1px solid #d7e1ea;border-radius:10px;background:white}
+dl div{padding:14px}dt{margin:0;font-size:13px}dd{margin:2px 0 0;font-size:24px;font-weight:650}
+.scroll{overflow:auto}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}
+th,td{padding:11px 14px;white-space:nowrap}
+thead{background:#e6edf3;color:#30485e}
+tbody tr+tr{border-top:1px solid #e5ebf0}
+tbody th{position:sticky;left:0;background:white}
+.grid td{width:100%;padding-left:0}
+.legend{display:flex;gap:10px 16px;flex-wrap:wrap;margin:16px 0;font-size:13px}
+b{display:inline-block;text-align:center;background:#e3e9ee;min-width:21px;margin:1px;border-radius:4px;font:600 13px/25px monospace}
+.b0{background:#8ce4ce}.b1{background:#b8e6ab}.b2{background:#e1eb97}.b3{background:#ffda82}
+.b4{background:#ffb273}.b5{background:#b73c37;color:white}.b6{background:#79294d;color:white}
+</style>
+</head>
+<body><main>
+<h1>Free API Health Gateway</h1>
+<p>Generated <time>${escapeHtml(report.generated_at)}</time></p>
+<dl>${summary}</dl>
+<h2>Channels</h2>
+${htmlTable(statuses)}
+<h2>Latency heatmap</h2>
+<p>${escapeHtml(heatmap.cycles)} probe cycles · oldest to newest</p>
+${htmlGrid(heatmap)}
+<h2>Window statistics</h2>
+${htmlTable(heatmapStats(heatmap))}
+</main></body>
+</html>\n`;
 }

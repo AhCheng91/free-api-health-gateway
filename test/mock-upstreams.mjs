@@ -70,6 +70,28 @@ export async function startMockUpstreams({ port = 0, host = '127.0.0.1', slowDel
     const rest = `/${segments.slice(1).join('/')}`;
     bump(prefix);
 
+    if (rest === '/chat/completions' && method === 'POST'
+      && ['sse-slow', 'sse-truncated', 'sse-malformed', 'sse-ratelimited'].includes(prefix)) {
+      await drain(req);
+      if (prefix === 'sse-ratelimited') return sendJson(res, 429, { error: { message: 'rate limited' } });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (delta, finish_reason = null) => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason }] })}\n\n`);
+      };
+      if (prefix === 'sse-slow') {
+        for (const content of ['one', 'two', 'three']) {
+          if (!await sleepCancellable(40, req, res, activeTimers)) return;
+          send({ content });
+        }
+      } else {
+        send({ content: 'one' });
+        if (prefix === 'sse-truncated') return res.end();
+        res.write('data: {not-json\n\n');
+      }
+      send({}, 'stop');
+      return res.end('data: [DONE]\n\n');
+    }
+
     if (prefix === 'ratelimited') {
       await drain(req);
       return sendJson(res, 429, { error: { message: 'free tier exhausted' } });

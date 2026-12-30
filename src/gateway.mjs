@@ -15,7 +15,7 @@ import {
   isRetryableOutcome,
   tierOf,
 } from './health.mjs';
-import { buildReport } from './report.mjs';
+import { buildReport, formatReportHtml } from './report.mjs';
 import { TokenBucket, checkChannelEligibility, selectCandidates } from './selector.mjs';
 import { effectiveBreakerState, mergeProbe } from './state.mjs';
 
@@ -29,6 +29,7 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB
  * - `GET /v1/models`
  * - `GET /healthz`
  * - `GET /stats`
+ * - `GET /dashboard`
  *
  * The server begins listening immediately on `config.host:config.port` (`port: 0` allowed;
  * read the bound port from `server.address().port` after the `listening` event).
@@ -36,6 +37,8 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB
  * @param {object} options
  * @param {object} options.config Normalised gateway config.
  * @param {Record<string, object>} options.states Mutable map of `channelId -> ChannelState`.
+ * @param {object[]} [options.history] Shared probe snapshots for reports.
+ * @param {object|null} [options.alerts] Shared alert state for the dashboard count.
  * @param {(msg:string) => void} [options.log] Logger callback (never called with secrets).
  * @param {Record<string,string|undefined>} [options.env=process.env] Environment for key resolution.
  * @param {typeof fetch} [options.fetchImpl=fetch] Injectable fetch implementation.
@@ -47,6 +50,8 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB
 export function createGateway({
   config,
   states,
+  history = [],
+  alerts = null,
   log = () => {},
   env = process.env,
   fetchImpl = globalThis.fetch,
@@ -91,6 +96,16 @@ export function createGateway({
     if (method === 'GET' && pathname === '/stats') {
       return handleStats(res);
     }
+    if (method === 'GET' && pathname === '/dashboard') {
+      const report = buildReport(config, states, nowFn(), history);
+      const html = formatReportHtml(report, { refresh: true, alerts });
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      });
+      return res.end(html);
+    }
     if (method === 'GET' && pathname === '/v1/models') {
       return handleModels(res);
     }
@@ -99,7 +114,7 @@ export function createGateway({
     }
 
     const allowed = pathname === '/v1/chat/completions' ? 'POST'
-      : ['/v1/models', '/stats', '/healthz'].includes(pathname) ? 'GET' : null;
+      : ['/v1/models', '/stats', '/healthz', '/dashboard'].includes(pathname) ? 'GET' : null;
     if (allowed) {
       res.setHeader('allow', allowed);
       return sendJson(res, 405, { error: { message: 'Method not allowed', type: 'method_not_allowed' } });
@@ -135,7 +150,7 @@ export function createGateway({
   }
 
   function handleStats(res) {
-    const report = buildReport(config, states, nowFn());
+    const report = buildReport(config, states, nowFn(), history);
     sendJson(res, 200, report);
   }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Add optional SSE chat probes with first-byte and first-token timing, chunk throughput, completion markers and retryable truncation and malformed event failures.
+- Store bounded probe history and alert transitions in the compatible version 1 state file. Add `fahg heatmap`, latency and TTFT percentiles, success rates and HTTP outcome counts.
+- Add `fahg alerts` with four rule types, per-channel cooldowns, reminders, recovery events and dry-run or loopback-only webhook delivery.
+- Serve a self-refreshing `/dashboard`, include the heatmap in `/stats` and Markdown reports, and support standalone HTML and text exports.
+- Expand the CLI documentation, loopback examples, mock streams and integration tests.
+
 ## 0.2.0
 
 - Cap jittered backoff, allow fractional per-minute limits and reserve a single half-open trial.

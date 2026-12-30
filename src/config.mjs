@@ -18,13 +18,15 @@ const CREDENTIAL_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-a
 
 /**
  * Return a fresh copy of the built-in defaults.
- * @returns {{port:number, host:string, probe:object, policy:object}}
+ * @returns {{port:number, host:string, probe:object, policy:object, alerts:object}}
  */
 export function defaults() {
   return {
     port: 8787,
     host: '127.0.0.1',
-    probe: { method: 'chat', timeout_ms: 8000, concurrency: 4, interval_s: 300, prompt: 'ping' },
+    probe: { method: 'chat', timeout_ms: 8000, concurrency: 4, interval_s: 300, prompt: 'ping',
+      stream: false, stream_max_tokens: 8, history_cycles: 24 },
+    alerts: { enabled: false, dry_run: true, cooldown_s: 300, webhook_url: null, rules: [] },
     policy: {
       cooldown_base_s: 20,
       cooldown_max_s: 600,
@@ -91,6 +93,10 @@ export function normalizeConfig(raw, source = 'config') {
   nonNegative(probe.interval_s, where('probe.interval_s'));
   if (typeof probe.prompt !== 'string' || !probe.prompt) throw new Error(where('probe.prompt must be a non-empty string'));
 
+  if (typeof probe.stream !== 'boolean') throw new Error(where('probe.stream must be a boolean'));
+  integerWithin(probe.stream_max_tokens, 4096, where('probe.stream_max_tokens'));
+  integerWithin(probe.history_cycles, 500, where('probe.history_cycles'));
+
   const policyIn = raw.policy ?? {};
   if (!isPlainObject(policyIn)) throw new Error(where('policy must be an object'));
   checkFields(policyIn, Object.keys(d.policy), where('policy'));
@@ -117,7 +123,9 @@ export function normalizeConfig(raw, source = 'config') {
     return channel;
   });
 
-  return { port, host, probe, policy, channels };
+  const alerts = normalizeAlerts(raw.alerts === undefined ? {} : raw.alerts, d.alerts, seen,
+    probe.history_cycles, where('alerts'));
+  return { port, host, probe, policy, channels, alerts };
 }
 
 /**
@@ -130,7 +138,7 @@ export function normalizeChannel(ch, where = 'channel') {
   if (!isPlainObject(ch)) throw new Error(`${where} must be an object`);
   checkFields(ch, ['id', 'label', 'base_url', 'api_key_env', 'headers', 'models'], where);
   const { id } = ch;
-  if (typeof id !== 'string' || !SLUG.test(id) || reserved(id)) {
+  if (!validId(id)) {
     throw new Error(`${where}.id must be a lowercase slug (a-z, 0-9, "-", "_")`);
   }
   if (typeof ch.base_url !== 'string' || !ch.base_url) throw new Error(`${where}.base_url must be a non-empty string`);
@@ -248,4 +256,69 @@ function positive(v, name) {
 
 function nonNegative(v, name) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new Error(`${name} must be a number >= 0`);
+}
+
+export function validId(id) {
+  return typeof id === 'string' && SLUG.test(id) && !reserved(id);
+}
+
+function integerWithin(value, max, name) {
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be an integer 1-${max}`);
+  }
+}
+
+// Validate the literal authority too. URL alone canonicalizes alternate numeric
+// addresses and silently strips some control characters. Never echo the input.
+export function loopbackWebhook(value) {
+  if (typeof value !== 'string' || /[\\\s\x00-\x1f\x7f]/.test(value)
+    || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' || url.username || url.password
+      || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
+    // Pin localhost so delivery never depends on DNS or the hosts file.
+    if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+const RULE_TYPES = ['consecutive_failures', 'p95_latency_ms', 'ttft_ms', '429_spike'];
+
+function normalizeAlerts(raw, base, channelIds, cycles, where) {
+  if (!isPlainObject(raw)) throw new Error(`${where} must be an object`);
+  checkFields(raw, Object.keys(base), where);
+  const alerts = { ...base, ...raw };
+  for (const field of ['enabled', 'dry_run']) {
+    if (typeof alerts[field] !== 'boolean') throw new Error(`${where}.${field} must be a boolean`);
+  }
+  positive(alerts.cooldown_s, `${where}.cooldown_s`);
+  if (alerts.webhook_url !== null && !loopbackWebhook(alerts.webhook_url)) {
+    throw new Error(`${where}.webhook_url must be a loopback HTTP URL without credentials`);
+  }
+  if (!Array.isArray(alerts.rules)) throw new Error(`${where}.rules must be an array`);
+  const ids = new Set();
+  alerts.rules = alerts.rules.map((item, index) => {
+    const name = `${where}.rules[${index}]`;
+    if (!isPlainObject(item)) throw new Error(`${name} must be an object`);
+    checkFields(item, ['id', 'type', 'channel', 'threshold', 'severity', 'cooldown_s', 'window_cycles'], name);
+    const rule = { severity: 'warning', cooldown_s: alerts.cooldown_s, window_cycles: cycles, ...item };
+    if (!validId(rule.id)) throw new Error(`${name}.id must be a lowercase slug`);
+    if (ids.has(rule.id)) throw new Error(`${name}.id is duplicated, rule ids must be unique`);
+    ids.add(rule.id);
+    if (!RULE_TYPES.includes(rule.type)) throw new Error(`${name}.type must be one of ${RULE_TYPES.join(', ')}`);
+    if (rule.channel !== '*' && !channelIds.has(rule.channel)) {
+      throw new Error(`${name}.channel must be "*" or an existing channel id`);
+    }
+    if (!['info', 'warning', 'critical'].includes(rule.severity)) {
+      throw new Error(`${name}.severity must be info, warning or critical`);
+    }
+    positive(rule.threshold, `${name}.threshold`);
+    positive(rule.cooldown_s, `${name}.cooldown_s`);
+    integerWithin(rule.window_cycles, cycles, `${name}.window_cycles`);
+    return rule;
+  });
+  return alerts;
 }

@@ -1,6 +1,6 @@
 {
   "name": "free-api-health-gateway",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Health checks and health-aware failover for pools of free-tier OpenAI-compatible APIs.",
   "type": "module",
   "bin": {
@@ -22,7 +22,12 @@
     "failover",
     "circuit-breaker",
     "llm-gateway",
-    "health-check"
+    "health-check",
+    "sse",
+    "ttft",
+    "heatmap",
+    "alerting",
+    "streaming"
   ],
   "license": "MIT",
   "files": [

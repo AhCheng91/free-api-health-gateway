@@ -1,37 +1,50 @@
 /**
  * Command-line interface for free-api-health-gateway (`fahg`).
  *
- * Subcommands:
- * - `fahg probe  [--config f] [--state f] [--json] [--out file]`
- * - `fahg serve  [--config f] [--state f] [--port n]`
- * - `fahg report [--config f] [--state f] [--format md|json] [--out file]`
- * - `fahg models [--config f] [--state f] [--json]`
- *
  * @module cli
  */
 
 import { once } from 'node:events';
 import { writeFileSync } from 'node:fs';
+import { evaluateAndDispatch } from './alerts.mjs';
+import { buildHeatmap, formatHeatmapText } from './heatmap.mjs';
 import { loadConfig } from './config.mjs';
 import { createGateway } from './gateway.mjs';
 import { probeAll, tierOf } from './health.mjs';
 import {
   buildReport,
   formatProbeTable,
+  formatReportHtml,
   formatReportJson,
   formatReportMarkdown,
 } from './report.mjs';
-import { createProbeCycle, loadState, mergeProbe, saveState, syncStates } from './state.mjs';
+import {
+  appendHistory, createProbeCycle, loadHistory, loadLedger, loadState, mergeProbe, saveState,
+  snapshotFromResults, syncStates,
+} from './state.mjs';
 
 const DEFAULT_CONFIG = 'config.json';
 const DEFAULT_STATE = '.fahg-state.json';
 
 const USAGE = `Usage:
-  fahg probe  [--config <file>] [--state <file>] [--json] [--out <file>]
-  fahg serve  [--config <file>] [--state <file>] [--port <n>] [--no-initial-probe]
-  fahg report [--config <file>] [--state <file>] [--format md|json] [--out <file>]
-  fahg models [--config <file>] [--state <file>] [--json]
+  fahg probe   [--config <file>] [--state <file>] [--stream] [--json] [--out <file>]
+  fahg serve   [--config <file>] [--state <file>] [--port <n>] [--no-initial-probe]
+  fahg report  [--config <file>] [--state <file>] [--format md|json|html|text] [--out <file>]
+  fahg heatmap [--config <file>] [--state <file>] [--json]
+  fahg alerts  [--config <file>] [--state <file>] [--json] [--dry-run]
+  fahg models  [--config <file>] [--state <file>] [--json]
 `;
+
+const BOOLEAN_FLAGS = ['json', 'no-initial-probe', 'stream', 'dry-run'];
+const COMMAND_FLAGS = {
+  json: ['probe', 'models', 'heatmap', 'alerts'],
+  format: ['report'],
+  out: ['probe', 'report'],
+  port: ['serve'],
+  'no-initial-probe': ['serve'],
+  stream: ['probe'],
+  'dry-run': ['alerts'],
+};
 
 /**
  * Parse CLI arguments into command name and flags.
@@ -50,11 +63,11 @@ export function parseArgs(argv) {
     }
     if (arg.startsWith('--')) {
       const name = arg.slice(2).split('=')[0];
-      if (!['config', 'state', 'json', 'format', 'out', 'port', 'no-initial-probe'].includes(name)) {
+      if (!['config', 'state'].includes(name) && !Object.hasOwn(COMMAND_FLAGS, name)) {
         throw new Error(`Unknown flag --${name}`);
       }
       if (Object.hasOwn(flags, name)) throw new Error(`Duplicate flag --${name}`);
-      if (arg.endsWith('=') || (arg.includes('=') && ['json', 'no-initial-probe'].includes(name))) {
+      if (arg.endsWith('=') || (arg.includes('=') && BOOLEAN_FLAGS.includes(name))) {
         throw new Error(`Invalid value for --${name}`);
       }
       const eq = arg.indexOf('=');
@@ -62,7 +75,7 @@ export function parseArgs(argv) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
       } else {
         const key = arg.slice(2);
-        if (key === 'json' || key === 'no-initial-probe') {
+        if (BOOLEAN_FLAGS.includes(key)) {
           flags[key] = true;
         } else {
           const next = argv[i + 1];
@@ -82,10 +95,8 @@ export function parseArgs(argv) {
     }
   }
 
-  const commands = { json: ['probe', 'models'], format: ['report'], out: ['probe', 'report'],
-    port: ['serve'], 'no-initial-probe': ['serve'] };
   for (const flag of Object.keys(flags)) {
-    if (commands[flag] && !commands[flag].includes(command)) throw new Error(`Unexpected flag --${flag}`);
+    if (COMMAND_FLAGS[flag] && !COMMAND_FLAGS[flag].includes(command)) throw new Error(`Unexpected flag --${flag}`);
   }
   return { command, flags };
 }
@@ -128,7 +139,7 @@ export async function runCli(argv, io = {}) {
     return 0;
   }
 
-  if (!['probe', 'serve', 'models', 'report'].includes(command)) {
+  if (!['probe', 'serve', 'models', 'report', 'heatmap', 'alerts'].includes(command)) {
     logErr(`Unknown command: ${command}`);
     stderr.write(USAGE);
     return 1;
@@ -144,6 +155,14 @@ export async function runCli(argv, io = {}) {
     if (command === 'report') {
       return await runReport({ config, statePath, flags, stdout, logErr, env, nowFn });
     }
+    if (command === 'heatmap') {
+      const heatmap = buildHeatmap(config, loadHistory(statePath, logErr));
+      stdout.write(flags.json ? `${JSON.stringify(heatmap, null, 2)}\n` : formatHeatmapText(heatmap));
+      return 0;
+    }
+    if (command === 'alerts') {
+      return await runAlerts({ config, statePath, flags, stdout, logErr, fetchImpl, nowFn });
+    }
     if (command === 'models') {
       return await runModels({ config, statePath, flags, stdout, logErr, env });
     }
@@ -157,10 +176,10 @@ export async function runCli(argv, io = {}) {
 }
 
 async function runProbe({ config, statePath, flags, stdout, logErr, env, fetchImpl, nowFn, rand }) {
-  const loaded = loadState(statePath, logErr);
-  const states = syncStates(config.channels, loaded, env);
-
-  const results = await probeAll(config.channels, config.probe, { env, fetchImpl, nowFn });
+  const { channels, history, alerts } = loadLedger(statePath, logErr);
+  const states = syncStates(config.channels, channels, env);
+  const probe = flags.stream ? { ...config.probe, stream: true } : config.probe;
+  const results = await probeAll(config.channels, probe, { env, fetchImpl, nowFn });
   for (const ch of config.channels) {
     const res = results.get(ch.id);
     if (!res) continue;
@@ -173,12 +192,22 @@ async function runProbe({ config, statePath, flags, stdout, logErr, env, fetchIm
     );
   }
 
-  saveState(statePath, states);
-
   const now = nowFn();
-  const output = flags.json
-    ? `${formatReportJson(buildReport(config, states, now))}\n`
-    : formatProbeTable(config, states);
+  appendHistory(history, snapshotFromResults(results, now), config.probe.history_cycles);
+  saveState(statePath, states, history, alerts);
+
+  let output;
+  if (flags.json) {
+    const report = buildReport(config, states, now, history);
+    // First-token and framing details are useful for this run only.
+    for (const row of report.channels) {
+      const result = results.get(row.id);
+      if (result?.clean_end != null) row.stream = result;
+    }
+    output = `${formatReportJson(report)}\n`;
+  } else {
+    output = formatProbeTable(config, states);
+  }
 
   if (typeof flags.out === 'string') {
     writeFileSync(flags.out, output, 'utf8');
@@ -190,24 +219,52 @@ async function runProbe({ config, statePath, flags, stdout, logErr, env, fetchIm
 }
 
 function runReport({ config, statePath, flags, stdout, logErr, env, nowFn }) {
-  const loaded = loadState(statePath, logErr);
-  const states = syncStates(config.channels, loaded, env);
+  const { channels, history } = loadLedger(statePath, logErr);
+  const states = syncStates(config.channels, channels, env);
   const format = typeof flags.format === 'string' ? flags.format.toLowerCase() : 'md';
-  if (format !== 'md' && format !== 'json') {
-    logErr(`Error: --format must be "md" or "json", got ${JSON.stringify(format)}`);
+  const formats = {
+    md: formatReportMarkdown,
+    json: report => `${formatReportJson(report)}\n`,
+    html: formatReportHtml,
+    text: report => formatHeatmapText(report.heatmap),
+  };
+  if (!Object.hasOwn(formats, format)) {
+    logErr('Error: --format must be "md", "json", "html" or "text"');
     return 1;
   }
-
-  const report = buildReport(config, states, nowFn());
-  const output = format === 'json'
-    ? `${formatReportJson(report)}\n`
-    : formatReportMarkdown(report);
+  const output = formats[format](buildReport(config, states, nowFn(), history));
 
   if (typeof flags.out === 'string') {
     writeFileSync(flags.out, output, 'utf8');
   }
   stdout.write(output);
   return 0;
+}
+
+async function runAlerts({ config, statePath, flags, stdout, logErr, fetchImpl, nowFn }) {
+  if (!config.alerts.enabled) {
+    stdout.write(flags.json ? '{"enabled":false,"message":"Alerts disabled."}\n' : 'Alerts disabled.\n');
+    return 0;
+  }
+
+  if (flags['dry-run']) config.alerts.dry_run = true;
+  const { channels, history, alerts } = loadLedger(statePath, logErr);
+  const result = await evaluateAndDispatch({
+    config, states: channels, history, alertState: alerts, now: nowFn(), fetchImpl,
+  });
+  saveState(statePath, channels, history, result.state);
+  const { delivery } = result;
+  if (flags.json) {
+    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    for (const group of ['triggered', 'resolved', 'suppressed']) {
+      for (const event of result[group]) {
+        stdout.write(`${group} [${event.severity}] ${event.message}\n`);
+      }
+    }
+    stdout.write(`${result.active.length} active, ${delivery.delivered} delivered, ${delivery.skipped} skipped, ${delivery.failed} failed${delivery.dry_run ? ' (dry run)' : ''}\n`);
+  }
+  return delivery.failed ? 1 : 0;
 }
 
 function runModels({ config, statePath, flags, stdout, logErr, env }) {
@@ -269,19 +326,43 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
     effectiveConfig.port = parsedPort;
   }
 
-  const loaded = loadState(statePath, logErr);
-  const states = syncStates(effectiveConfig.channels, loaded, env);
+  const { channels, history, alerts } = loadLedger(statePath, logErr);
+  const states = syncStates(effectiveConfig.channels, channels, env);
+  const historyLimit = effectiveConfig.probe.history_cycles;
+  if (history.length > historyLimit) history.splice(0, history.length - historyLimit);
 
   const persist = () => {
     try {
-      saveState(statePath, states);
+      saveState(statePath, states, history, alerts);
     } catch (err) {
       logErr(`Warning: ${err.message}`);
     }
   };
 
+  const deliveries = new Set();
+  const checkAlerts = (rulesConfig = effectiveConfig) => {
+    if (!rulesConfig.alerts.enabled) return persist();
+    const pending = evaluateAndDispatch({
+      config: rulesConfig, states, history, alertState: alerts, now: nowFn(), fetchImpl, log: logErr,
+      onEvaluated({ state }) {
+        // Live updates only touch streak rules. Full cycles also prune removed rules.
+        if (rulesConfig === effectiveConfig) {
+          for (const key of Object.keys(alerts)) delete alerts[key];
+        }
+        Object.assign(alerts, state);
+        persist();
+      },
+    }).catch(() => logErr('Warning: alert processing failed.'));
+    deliveries.add(pending);
+    pending.finally(() => deliveries.delete(pending));
+  };
+  // Avoid recomputing window percentiles on the live request path.
+  const streaks = effectiveConfig.alerts.rules.filter(rule => rule.type === 'consecutive_failures');
+  const liveConfig = { ...effectiveConfig, alerts: { ...effectiveConfig.alerts, rules: streaks } };
   const trials = new Set();
-  const runProbeCycle = createProbeCycle(effectiveConfig, states, { trials, persist, env, fetchImpl, nowFn, rand });
+  const runProbeCycle = createProbeCycle(effectiveConfig, states, {
+    trials, persist: checkAlerts, history, historyLimit, env, fetchImpl, nowFn, rand,
+  });
 
   if (!flags['no-initial-probe']) {
     await runProbeCycle();
@@ -296,7 +377,9 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
     nowFn,
     rand,
     trials,
-    onStateChange: persist,
+    history,
+    alerts: effectiveConfig.alerts.enabled ? alerts : null,
+    onStateChange: streaks.length ? () => checkAlerts(liveConfig) : persist,
   });
 
   await once(gw.server, 'listening');
@@ -305,9 +388,13 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
   stdout.write(`fahg listening on http://${effectiveConfig.host}:${port}\n`);
 
   let intervalTimer = null;
+  let backgroundProbe = null;
   if (effectiveConfig.probe.interval_s > 0) {
     intervalTimer = setInterval(() => {
-      runProbeCycle().catch((err) => logErr(`Background probe error: ${err.message}`));
+      if (backgroundProbe) return;
+      backgroundProbe = runProbeCycle()
+        .catch(err => logErr(`Background probe error: ${err.message}`))
+        .finally(() => { backgroundProbe = null; });
     }, effectiveConfig.probe.interval_s * 1000);
     if (typeof intervalTimer.unref === 'function') intervalTimer.unref();
   }
@@ -323,6 +410,8 @@ async function runServe({ config, statePath, flags, stdout, logErr, env, fetchIm
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
   });
+  await backgroundProbe;
+  await Promise.all(deliveries);
 
   return 0;
 }

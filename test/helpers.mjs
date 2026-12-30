@@ -4,6 +4,9 @@
  * @module test/helpers
  */
 
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runCli } from '../src/cli.mjs';
 import { startMockUpstreams } from './mock-upstreams.mjs';
 
 /** Placeholder keys — never real credentials. */
@@ -25,6 +28,10 @@ export const FAKE_ENV = {
  */
 export function mockChannel(prefix, overrides = {}) {
   const envName = {
+    'sse-slow': 'OK_KEY',
+    'sse-truncated': 'OK_KEY',
+    'sse-malformed': 'OK_KEY',
+    'sse-ratelimited': 'OK_KEY',
     ok: 'OK_KEY',
     ok2: 'OK2_KEY',
     ratelimited: 'RL_KEY',
@@ -60,4 +67,23 @@ export function mockChannel(prefix, overrides = {}) {
 export async function withMock(options = {}) {
   const mock = await startMockUpstreams(options);
   return { mock, urlFor: (prefix) => `${mock.baseUrl}/${prefix}` };
+}
+
+/** Short-lived workspaces for ledger and CLI integration tests. */
+export function cliWorkspace(t, config = { channels: [] }) {
+  const dir = mkdtempSync('test/fahg-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = join(dir, 'config.json');
+  const statePath = join(dir, 'state.json');
+  writeFileSync(configPath, JSON.stringify(config));
+  async function run(args, options = {}) {
+    let stdout = '';
+    let stderr = '';
+    const code = await runCli([...args, '--config', configPath, '--state', statePath], {
+      stdout: { write(s) { stdout += s; } }, stderr: { write(s) { stderr += s; } },
+      env: FAKE_ENV, nowFn: () => 100000, rand: () => 0.5, ...options,
+    });
+    return { code, stdout, stderr };
+  }
+  return { dir, configPath, statePath, run };
 }

@@ -5,10 +5,10 @@ import { startMockUpstreams } from '../test/mock-upstreams.mjs';
 import { runCli } from '../src/cli.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { createGateway } from '../src/gateway.mjs';
-import { loadState } from '../src/state.mjs';
+import { loadLedger } from '../src/state.mjs';
 
 const config = loadConfig('examples/demo.config.json');
-const dir = mkdtempSync('examples/.demo-');
+const dir = mkdtempSync('examples/demo-temp-');
 const mock = await startMockUpstreams();
 let gateway;
 try {
@@ -23,9 +23,9 @@ try {
   writeFileSync(path, JSON.stringify(config));
   console.log('1. Probe three local upstreams');
   if (await runCli(['probe', '--config', path, '--state', state], { env })) throw new Error('Probe failed');
-  const states = loadState(state);
+  const { channels: states, history } = loadLedger(state);
   const now = Math.max(...Object.values(states).map(s => s.cooldown_until)) + 1;
-  gateway = createGateway({ config, states, env, nowFn: () => now, log: console.log });
+  gateway = createGateway({ config, states, history, env, nowFn: () => now, log: console.log });
   await once(gateway.server, 'listening');
   const base = 'http://127.0.0.1:' + gateway.server.address().port;
   for (const [i, content] of ['Hello from the demo', 'Hello again'].entries()) {

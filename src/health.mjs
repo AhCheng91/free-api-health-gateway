@@ -21,6 +21,8 @@ export const OUTCOMES = Object.freeze({
   NOT_FOUND: 'not_found',
   NETWORK_ERROR: 'network_error',
   BAD_REQUEST: 'bad_request',
+  STREAM_TRUNCATED: 'stream_truncated',
+  STREAM_MALFORMED: 'stream_malformed',
 });
 
 const RETRYABLE_OUTCOMES = new Set([
@@ -28,6 +30,8 @@ const RETRYABLE_OUTCOMES = new Set([
   OUTCOMES.SERVER_ERROR,
   OUTCOMES.TIMEOUT,
   OUTCOMES.NETWORK_ERROR,
+  OUTCOMES.STREAM_TRUNCATED,
+  OUTCOMES.STREAM_MALFORMED,
 ]);
 
 /**
@@ -208,6 +212,10 @@ export function describeOutcome(result) {
       return `Upstream server error (${http ?? '5xx'})${detail}.`;
     case OUTCOMES.TIMEOUT:
       return `Request timed out${latency}${detail}.`;
+    case OUTCOMES.STREAM_TRUNCATED:
+      return 'Stream ended without a finish marker.';
+    case OUTCOMES.STREAM_MALFORMED:
+      return 'Stream contained malformed data.';
     case OUTCOMES.NETWORK_ERROR:
       return `Network error reaching upstream${detail}.`;
     default:
@@ -222,7 +230,7 @@ export function describeOutcome(result) {
  * and the channel has at least one model; otherwise falls back to `GET <base_url>/models`.
  *
  * @param {{id:string, base_url:string, api_key_env:string, models:object[], headers?:Record<string,string>}} channel
- * @param {{method?:string, timeout_ms?:number, prompt?:string}} probeConfig
+ * @param {{method?:string, stream?:boolean, stream_max_tokens?:number, timeout_ms?:number, prompt?:string}} probeConfig
  * @param {object} [options]
  * @param {Record<string,string|undefined>} [options.env=process.env] Environment object for key lookup.
  * @param {typeof fetch} [options.fetchImpl=fetch] Injectable fetch implementation.
@@ -233,6 +241,14 @@ export async function probeChannel(channel, probeConfig = {}, options = {}) {
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const nowFn = options.nowFn ?? Date.now;
+
+  const method = probeConfig.method ?? 'chat';
+  const useChat = method === 'chat' && Array.isArray(channel.models) && channel.models.length > 0;
+  if (useChat && probeConfig.stream === true) {
+    const { probeStream } = await import('./stream-probe.mjs');
+    const result = await probeStream(channel, probeConfig, options);
+    return { ...result, latency_ms: result.total_ms };
+  }
 
   const key = resolveKey(channel, env);
   if (!key) {
@@ -245,11 +261,9 @@ export async function probeChannel(channel, probeConfig = {}, options = {}) {
     };
   }
 
-  const method = probeConfig.method ?? 'chat';
   const timeoutMs = probeConfig.timeout_ms ?? 8000;
   const prompt = probeConfig.prompt ?? 'ping';
 
-  const useChat = method === 'chat' && Array.isArray(channel.models) && channel.models.length > 0;
   const url = useChat ? `${channel.base_url}/chat/completions` : `${channel.base_url}/models`;
 
   const headers = {
@@ -315,7 +329,7 @@ export async function probeChannel(channel, probeConfig = {}, options = {}) {
  * Unconfigured channels are skipped and returned as `null` results.
  *
  * @param {object[]} channels Normalised channel list.
- * @param {{method?:string, timeout_ms?:number, concurrency?:number, prompt?:string}} probeConfig
+ * @param {{method?:string, stream?:boolean, stream_max_tokens?:number, timeout_ms?:number, concurrency?:number, prompt?:string}} probeConfig
  * @param {object} [options]
  * @param {Record<string,string|undefined>} [options.env=process.env]
  * @param {typeof fetch} [options.fetchImpl=fetch]

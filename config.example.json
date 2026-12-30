@@ -6,7 +6,10 @@
     "timeout_ms": 8000,
     "concurrency": 4,
     "interval_s": 300,
-    "prompt": "ping"
+    "prompt": "ping",
+    "stream": false,
+    "stream_max_tokens": 8,
+    "history_cycles": 24
   },
   "policy": {
     "cooldown_base_s": 20,
@@ -15,6 +18,17 @@
     "breaker_reset_s": 120,
     "rate_limit_per_min": 0,
     "max_attempts": 4
+  },
+  "alerts": {
+    "enabled": false,
+    "dry_run": true,
+    "cooldown_s": 300,
+    "webhook_url": "http://127.0.0.1:9109/alerts",
+    "rules": [
+      { "id": "down", "type": "consecutive_failures", "channel": "*", "threshold": 3, "severity": "critical", "cooldown_s": 600 },
+      { "id": "slow-start", "type": "ttft_ms", "channel": "*", "threshold": 800 },
+      { "id": "quota", "type": "429_spike", "channel": "*", "threshold": 3, "window_cycles": 5 }
+    ]
   },
   "channels": [
     {

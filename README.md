@@ -99,13 +99,84 @@ All commands accept `--config FILE` and `--state FILE`. Use a separate state fil
 
 ```sh
 node bin/fahg.mjs probe --json --out probe.json
+node bin/fahg.mjs probe --stream --json
+node bin/fahg.mjs heatmap
+node bin/fahg.mjs heatmap --json
+node bin/fahg.mjs alerts --dry-run --json
 node bin/fahg.mjs models --json
 node bin/fahg.mjs report --format md --out health.md
 node bin/fahg.mjs report --format json
+node bin/fahg.mjs report --format html --out health.html
+node bin/fahg.mjs report --format text
 node bin/fahg.mjs serve --port 8787
 ```
 
 `GET /healthz` returns HTTP 200 with an `ok` flag. `GET /stats` includes saved counters for probes and live traffic. `GET /v1/models` lists configured models with their health, including cooling channels. Run `npm test` for the local test suite.
+
+## v0.3.0
+
+### Check streaming responses
+
+Run `fahg probe --stream --json` for a single check, or set `probe.stream` to `true` for manual and scheduled chat probes. Streaming defaults to `false`. The first configured model receives the probe prompt with `stream: true` and a `probe.stream_max_tokens` budget of 8 by default (1–4096). Catalog probes and channels without models still use `GET /models`. The probe timeout covers the entire stream.
+
+Each streaming result in the probe JSON has a `stream` object. Compare these measurements to locate delays.
+
+| Field | What it measures |
+| --- | --- |
+| `ttft_ms` | Time to the first body byte, including a possible SSE comment or role announcement. |
+| `first_token_ms` | Time to the first nonempty delta beyond the role, including reasoning or tool calls. |
+| `total_ms` | Elapsed time through completion or failure. This is the stream probe's latency. |
+| `chunks`, `bytes`, `tokens_per_second` | Delta count, body bytes read and delta chunks per second over the full probe. A chunk can contain several tokens. |
+| `saw_done`, `finish_reason`, `clean_end` | Whether the stream sent `[DONE]`, its last finish marker and whether a successful HTTP response reached either marker. |
+
+An unmeasurable time or rate is `null`. An EOF without either marker produces `stream_truncated`. Invalid JSON, non-object payloads and SSE events over 65,536 characters count as malformed. A malformed payload produces `stream_malformed` even if the stream later ends cleanly. This outcome takes precedence over truncation. Both failures trigger cooldown. The parser stops at `[DONE]` or an oversized event. Unrecognized finish reasons appear as `other`. The gateway discards probe text and saves only metrics and generated descriptions.
+
+### Read the latency heatmap
+
+`fahg heatmap` and `fahg report --format text` print the same grid and statistics. Each column represents a probe cycle, oldest first. Digits 0 through 6 follow the legend from under 100 ms to at least 5 seconds. A dot marks a missing measurement. Use `fahg heatmap --json` for per-cycle timestamps, HTTP status, success, latency and TTFT.
+
+- P50/P95/P99 use nearest rank. Sort the finite samples and take the value at position `ceil(percentile × sample_count / 100)`, starting at position 1. TTFT uses its own sample set. The text view shows TTFT P95.
+- The success rate counts only executed probes for that channel. Failed probes with measured latency contribute to the latency distribution. The error distribution groups all responses by HTTP code, including 200, and uses the outcome name when no status arrived.
+- Manual and scheduled cycles share a rolling history in the state file. `probe.history_cycles` defaults to 24 and accepts 1–500. Channels skipped during cooldown leave gaps. Live requests update counters and failure streaks without adding a cycle.
+- The state file stays at version 1. Optional `history` and `alerts` fields accompany the channel map. v0.2 state files load transparently with empty history and alert state. The gateway still writes atomically with mode `0600`.
+
+`GET /stats` and JSON reports include the heatmap. Markdown adds the grid once history exists. Use `fahg report --format html --out health.html` for a self-contained snapshot. While serving, open `http://127.0.0.1:8787/dashboard` to see the channel table, colored grid and active alert count when alerts are enabled. `GET /dashboard` refreshes every 15 seconds. Hover over a cell for its time and latency.
+
+### Evaluate alerts
+
+Alerts default to disabled, with `dry_run` set to `true`, a 300-second cooldown, no webhook and no rules. Merge this example into the top level of your config to evaluate rules locally.
+
+```json
+{
+  "alerts": {
+    "enabled": true,
+    "dry_run": true,
+    "cooldown_s": 300,
+    "webhook_url": "http://127.0.0.1:9109/alerts",
+    "rules": [
+      { "id": "down", "type": "consecutive_failures", "channel": "groq", "threshold": 3, "severity": "critical", "cooldown_s": 600 },
+      { "id": "slow", "type": "p95_latency_ms", "channel": "*", "threshold": 1500 },
+      { "id": "slow-start", "type": "ttft_ms", "channel": "*", "threshold": 800 },
+      { "id": "quota", "type": "429_spike", "channel": "*", "threshold": 3, "window_cycles": 5, "severity": "critical" }
+    ]
+  }
+}
+```
+
+Use unique lowercase rule IDs and either an existing channel ID or `*` for every channel. Severity defaults to `warning` and also accepts `info` and `critical`. A rule can override `cooldown_s` and narrow `window_cycles` to any integer from 1 through `probe.history_cycles`. The default window covers the full history.
+
+| Rule | Fires when |
+| --- | --- |
+| `consecutive_failures` | The current channel failure streak reaches the threshold. |
+| `p95_latency_ms` | P95 probe latency exceeds the threshold in milliseconds. |
+| `ttft_ms` | P95 time to the first body byte exceeds the threshold in milliseconds. |
+| `429_spike` | The number of HTTP 429 or `rate_limited` samples reaches the threshold. Each sample counts once. |
+
+Each rule and channel pair fires independently. While the condition persists, the first evaluation at or after the cooldown sends a reminder and restarts the cooldown. Recovery resolves immediately. A relapse during cooldown stays inactive until the deadline. A percentile rule with no samples clears.
+
+Run `fahg alerts` against saved state with the server stopped. Add `--json` for event and delivery details or `--dry-run` to force local evaluation. Dry runs and failed deliveries still advance saved cooldowns. Disabled alerts exit 0 with a note. A delivery failure exits 1. The server evaluates rules after every probe cycle and rechecks failure streaks on live updates.
+
+To send notifications, set `dry_run` to `false` and provide a loopback HTTP webhook. Only `127.0.0.1`, `localhost` (pinned to IPv4 loopback) and `[::1]` are accepted. Embedded credentials and redirects are refused. Each POST batches firing and resolved events in a JSON object with `source`, `version` and `events`. Delivery has a five-second deadline. Without a webhook, delivery is skipped.
 
 ## Troubleshooting
 
